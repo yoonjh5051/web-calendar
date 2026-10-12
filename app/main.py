@@ -156,6 +156,17 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 _failed: dict[str, list[float]] = {}
 LOCK_WINDOW = 300
 MAX_FAILS = 5
+MAX_TRACKED_IPS = 4096
+
+
+def forget_stale_failures(now: float):
+    """Drop expired buckets so a flood of distinct client addresses cannot grow this
+    dict without bound (every miss adds a key; only a success removes one)."""
+    if len(_failed) <= MAX_TRACKED_IPS:
+        return
+    for ip, times in list(_failed.items()):
+        if all(now - t >= LOCK_WINDOW for t in times):
+            del _failed[ip]
 
 
 def is_authed(request: Request) -> bool:
@@ -191,10 +202,14 @@ class LoginBody(BaseModel):
     password: str
 
 
+# async on purpose: the 0.5s penalty below must not hold a worker thread. FastAPI runs
+# a plain `def` endpoint in a bounded threadpool that every other endpoint here shares,
+# so sleeping in one let a few dozen concurrent wrong passwords stall the whole site.
 @app.post("/api/login")
-def login(body: LoginBody, request: Request):
+async def login(body: LoginBody, request: Request):
     ip = request.client.host if request.client else "?"
     now = time.time()
+    forget_stale_failures(now)
     fails = [t for t in _failed.get(ip, []) if now - t < LOCK_WINDOW]
     if len(fails) >= MAX_FAILS:
         raise HTTPException(429, "로그인 시도가 너무 많습니다. 잠시 후 다시 시도하세요.")
@@ -203,7 +218,7 @@ def login(body: LoginBody, request: Request):
     if not (ok_user and ok_pass):
         fails.append(now)
         _failed[ip] = fails
-        time.sleep(0.5)
+        await asyncio.sleep(0.5)
         raise HTTPException(401, "아이디 또는 비밀번호가 올바르지 않습니다.")
     _failed.pop(ip, None)
     request.session.clear()
@@ -253,6 +268,38 @@ def last_day(ev: dict) -> str:
 
 def is_past(ev: dict, today: str) -> bool:
     return last_day(ev) < today
+
+
+def series_ended(ev: dict, today: str) -> bool:
+    """True when nothing of this event is left in the present or future.
+
+    A plain event is simply over once its last day has passed. A recurring one is
+    not: it keeps coming back, so its title legitimately shows up in future months
+    and hiding it would be pointless. But a series with UNTIL/COUNT in the past is
+    as finished as a plain event, and used to keep its title in the detail view,
+    in search results and in the exported file while the month view already hid it.
+    """
+    if not ev.get("rrule"):
+        return is_past(ev, today)
+    all_day = bool(ev["all_day"])
+    try:
+        start = parse_point(ev["start"], all_day)
+        end = parse_point(ev["end"], all_day)
+        span = (end - start) + (timedelta(days=1) if all_day else timedelta(0))
+        rs = rrulestr(ev["rrule"], dtstart=start, forceset=True)
+        exdates = ev.get("exdates") or []
+        if isinstance(exdates, str):
+            exdates = json.loads(exdates or "[]")
+        for ex in exdates:
+            try:
+                rs.exdate(parse_point(ex, all_day))
+            except ValueError:
+                pass
+        # an occurrence that started earlier but still runs today has not passed
+        return rs.after(datetime.fromisoformat(today) - span, inc=True) is None
+    except Exception:
+        # unreadable rule: expand() falls back to the single start date, so judge it that way
+        return is_past(ev, today)
 
 
 def mask(ev: dict) -> dict:
@@ -453,7 +500,7 @@ def search_events(q: str, request: Request):
     result = [row_to_event(r, calendars) for r in rows]
     if should_mask(request):
         today = today_str()
-        result = [e for e in result if e["rrule"] or not is_past(e, today)]
+        result = [e for e in result if not series_ended(e, today)]
     return result
 
 
@@ -465,7 +512,7 @@ def get_event(event_id: int, request: Request):
     if not row:
         raise HTTPException(404, "일정을 찾을 수 없습니다.")
     ev = row_to_event(row, calendars)
-    if should_mask(request) and not ev["rrule"] and is_past(ev, today_str()):
+    if should_mask(request) and series_ended(ev, today_str()):
         mask(ev)
     return ev
 
@@ -782,7 +829,7 @@ def export(request: Request, calendar_id: Optional[int] = None):
     if should_mask(request):
         today = today_str()
         for r in rows:
-            if not r["rrule"] and is_past(r, today):
+            if series_ended(r, today):
                 r.update(title="일정", location="", memo="", uid=None)
     data = export_ics(APP_TITLE, rows)
     return Response(
