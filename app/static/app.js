@@ -279,6 +279,7 @@
           style: `--col:${sg.col};--span:${sg.span};--lane:${sg.lane};--c:${ev.color}`,
           title: ev.masked ? "지난 일정" : ev.title,
           onclick: (e) => { e.stopPropagation(); selectDay(ymd(addDays(ws, sg.col)), false); showDetail(ev); },
+          oncontextmenu: (e) => openEventMenu(e, ev),
         },
         !ev.all_day && !sg.contL ? h("span", { class: "t" }, ev.start.slice(11, 16)) : null,
         h("span", {}, ev.title)));
@@ -380,6 +381,7 @@
     return h("li", {
       class: "dp-item" + (ev.masked ? " masked" : ""), style: `--c:${ev.color};animation-delay:${Math.min(idx, 10) * 25}ms`,
       onclick: () => showDetail(ev),
+      oncontextmenu: (e) => openEventMenu(e, ev),
     },
     h("span", { class: "stripe" }),
     showDate ? h("div", { class: "time" }, h("b", {}, ev.all_day ? "종일" : fmtTime(ev.start.slice(11, 16)))) : timeCell(ev, ds),
@@ -454,6 +456,89 @@
   function openDaySheet() { if (isMobile()) document.body.classList.add("sheet-open"); }
   function closeDaySheet() { document.body.classList.remove("sheet-open"); }
   function closeSidebar() { document.body.classList.remove("side-open"); }
+
+  // ------------------------------------------------------------ event links
+  // A link carries the occurrence date as well as the id: one recurring event is a
+  // single row with many occurrences, and a link to "the 3rd of this month" should
+  // open that day, not the day the series happened to start.
+  function eventUrl(ev) {
+    return `${location.origin}/?event=${ev.id}&on=${(ev.occurrence || ev.start).slice(0, 10)}`;
+  }
+
+  function linkTarget() {
+    const q = new URLSearchParams(location.search);
+    const id = Number(q.get("event"));
+    if (!Number.isInteger(id) || id <= 0) return null;
+    const on = q.get("on") || "";
+    return { id, on: /^\d{4}-\d{2}-\d{2}$/.test(on) ? on : null };
+  }
+
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // the clipboard API needs a secure context; plain-http access falls back here
+      const ta = h("textarea", { style: "position:fixed;top:-100px;opacity:0" });
+      ta.value = text;
+      document.body.append(ta);
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand("copy"); } catch { /* give up below */ }
+      ta.remove();
+      return ok;
+    }
+  }
+
+  let menuEl = null;
+  function closeMenu() {
+    if (menuEl) { menuEl.remove(); menuEl = null; }
+  }
+
+  function openEventMenu(e, ev) {
+    e.preventDefault();
+    e.stopPropagation();
+    closeMenu();
+    menuEl = h("div", { class: "ctxmenu" },
+      h("button", {
+        type: "button",
+        onclick: async () => {
+          const url = eventUrl(ev);
+          closeMenu();
+          if (await copyText(url)) toast("일정 주소를 복사했어요");
+          else prompt("아래 주소를 복사하세요", url);
+        },
+      },
+      svg('<path d="M9 15l6-6M11 6l1.5-1.5a4 4 0 015.5 5.5L16.5 11M13 18l-1.5 1.5a4 4 0 01-5.5-5.5L7.5 13"/>'),
+      "일정 주소 복사"));
+    document.body.append(menuEl);
+    const gap = 8;
+    const x = Math.min(e.clientX, innerWidth - menuEl.offsetWidth - gap);
+    const y = Math.min(e.clientY, innerHeight - menuEl.offsetHeight - gap);
+    menuEl.style.left = `${Math.max(gap, x)}px`;
+    menuEl.style.top = `${Math.max(gap, y)}px`;
+  }
+
+  document.addEventListener("click", closeMenu);
+  document.addEventListener("scroll", closeMenu, true);
+  document.addEventListener("contextmenu", (e) => { if (!e.target.closest(".ctxmenu")) closeMenu(); });
+
+  // Opens what a copied link points at: the right month is already loaded by boot(),
+  // so this only has to find the occurrence and pop it open.
+  function openLinked(link) {
+    const mine = (e) => e.id === link.id;
+    const ev = S.events.find((e) => mine(e) && (!link.on || (e.occurrence || e.start).slice(0, 10) === link.on))
+      || S.events.find(mine);
+    if (!ev) { toast("링크의 일정을 찾을 수 없어요", true); return; }
+    if (S.hidden.has(ev.calendar_id)) {
+      // otherwise the link would open a popup over a day that looks empty
+      S.hidden.delete(ev.calendar_id);
+      save("hiddenCals", [...S.hidden]);
+      renderAll();
+    }
+    goTo((ev.occurrence || ev.start).slice(0, 10), false);
+    showDetail(ev);
+  }
 
   // ------------------------------------------------------------ detail
   const FREQ_TEXT = { DAILY: "매일", WEEKLY: "매주", MONTHLY: "매월", YEARLY: "매년" };
@@ -988,6 +1073,7 @@
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if (menuEl) return closeMenu();
       if (openModals.length) return closeModal(openModals[openModals.length - 1]);
       closeDaySheet(); closeSidebar();
       return;
@@ -1002,6 +1088,7 @@
 
   let resizeTimer;
   window.addEventListener("resize", () => {
+    closeMenu();
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(renderGrid, 120);
   });
@@ -1023,6 +1110,19 @@
       $("#hidePast").checked = S.hidePast;
       if (me.title) { $("#appTitle").textContent = me.title; document.title = me.title; }
     } catch { /* view only */ }
+
+    // A shared link decides which month to open. Without ?on we ask the server where
+    // the event lives, so the first render already shows the right grid.
+    const link = linkTarget();
+    if (link) {
+      let on = link.on;
+      if (!on) {
+        try { on = ((await api("GET", `/api/events/${link.id}`)).start || "").slice(0, 10); } catch { /* handled below */ }
+      }
+      if (on) { S.cur = new Date(parseYmd(on).getFullYear(), parseYmd(on).getMonth(), 1); S.selected = on; }
+    }
+
     await refresh();
+    if (link) openLinked(link);
   })();
 })();

@@ -408,6 +408,21 @@ input[type=date]::-webkit-calendar-picker-indicator, input[type=time]::-webkit-c
 .search-results .dp-item .time { width: 92px; }
 .search-empty { padding: 30px; text-align: center; color: var(--text-3); }
 
+/* right-click menu on an event (month grid and day list) */
+.ctxmenu {
+  position: fixed; z-index: 60; min-width: 168px; padding: 6px;
+  background: var(--surface); border: 1px solid var(--line-strong); border-radius: 12px;
+  box-shadow: var(--shadow); animation: menuIn .12s ease-out;
+}
+.ctxmenu button {
+  display: flex; align-items: center; gap: 9px; width: 100%; padding: 9px 10px;
+  border: 0; border-radius: 8px; background: none; cursor: pointer;
+  font: inherit; font-size: 14px; color: var(--text); text-align: left;
+}
+.ctxmenu button:hover { background: var(--bg-sunken); }
+.ctxmenu svg { width: 17px; height: 17px; color: var(--text-2); }
+@keyframes menuIn { from { opacity: 0; transform: translateY(-4px); } }
+
 .toast {
   position: fixed; left: 50%; bottom: calc(32px + env(safe-area-inset-bottom)); z-index: 90;
   transform: translate(-50%, 20px); opacity: 0; pointer-events: none;
