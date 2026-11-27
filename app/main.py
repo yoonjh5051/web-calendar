@@ -1,13 +1,18 @@
 import asyncio
 import hashlib
 import hmac
+import http.client
+import ipaddress
 import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
+import ssl
 import time
-import urllib.request
+import urllib.parse
+from collections import deque
 from contextlib import asynccontextmanager, contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -142,21 +147,171 @@ async def lifespan(_app):
     task.cancel()
 
 
+SECRET_KEY = load_secret_key()
+SESSION_MAX_AGE = 60 * 60 * 24 * 7
+
+
+# ---- session generation: every session carries the generation it was issued under;
+# bumping the stored counter (logout-all, changed credentials) kills all older cookies.
+
+def session_generation() -> int:
+    try:
+        return int(get_setting("session_gen", "1"))
+    except ValueError:
+        return 1
+
+
+def bump_session_generation() -> int:
+    with db() as conn:
+        conn.execute("INSERT INTO settings (key, value) VALUES ('session_gen', '2') "
+                     "ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)")
+        return int(conn.execute("SELECT value FROM settings WHERE key = 'session_gen'").fetchone()["value"])
+
+
+def revoke_sessions_if_credentials_changed():
+    """A changed ADMIN_USERNAME/ADMIN_PASSWORD in .env invalidates every existing session."""
+    fp = hmac.new(SECRET_KEY.encode(), f"{ADMIN_USERNAME}\0{ADMIN_PASSWORD}".encode(), hashlib.sha256).hexdigest()
+    old = get_setting("credentials_fp", "")
+    if old and not hmac.compare_digest(old, fp):
+        print(f"[calendar] admin credentials changed; sessions revoked (generation {bump_session_generation()})",
+              flush=True)
+    if old != fp:
+        set_setting("credentials_fp", fp)
+
+
+revoke_sessions_if_credentials_changed()
+
+
+# ---- real client address: X-Forwarded-For is honoured only from the edge proxy.
+# TRUSTED_PROXIES is a comma list of IPs, CIDRs or hostnames (re-resolved every minute,
+# so a recreated Caddy container with a new address keeps working). Anything else on
+# the shared docker network that talks to us directly is seen as its own address.
+
+TRUSTED_PROXIES = [p.strip() for p in os.environ.get("TRUSTED_PROXIES", "127.0.0.1").split(",") if p.strip()]
+_trusted_cache: tuple[float, list] = (0.0, [])
+
+
+def trusted_proxy_nets() -> list:
+    global _trusted_cache
+    now = time.monotonic()
+    if now - _trusted_cache[0] < 60:
+        return _trusted_cache[1]
+    nets = []
+    for item in TRUSTED_PROXIES:
+        try:
+            nets.append(ipaddress.ip_network(item, strict=False))
+            continue
+        except ValueError:
+            pass
+        try:
+            addrs = {ai[4][0] for ai in socket.getaddrinfo(item, None, proto=socket.IPPROTO_TCP)}
+        except OSError:
+            addrs = set()
+        if len(addrs) == 1:
+            nets.append(ipaddress.ip_network(addrs.pop()))
+        elif addrs:
+            # several containers answer to this name (alias collision): trust none of them
+            print(f"[calendar] trusted proxy '{item}' resolves to {len(addrs)} addresses; ignoring it", flush=True)
+    _trusted_cache = (now, nets)
+    return nets
+
+
+def is_trusted_proxy(host: Optional[str]) -> bool:
+    try:
+        ip = ipaddress.ip_address(host or "")
+    except ValueError:
+        return False
+    return any(ip in net for net in trusted_proxy_nets())
+
+
+class ProxyHeadersMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope.get("client") and is_trusted_proxy(scope["client"][0]):
+            headers = dict(scope["headers"])
+            proto = headers.get(b"x-forwarded-proto", b"").decode("latin1").strip()
+            if proto in ("http", "https"):
+                scope["scheme"] = proto
+            # walk right to left: the first hop that is not one of our proxies is the client
+            hops = [h.strip() for h in headers.get(b"x-forwarded-for", b"").decode("latin1").split(",") if h.strip()]
+            for hop in reversed(hops):
+                if not is_trusted_proxy(hop):
+                    scope["client"] = (hop, 0)
+                    break
+        await self.app(scope, receive, send)
+
+
+# ---- CSRF: SameSite=Lax cookies still ride along on requests from any *.yunn.dev
+# sibling (same *site*), so every state-changing request must prove it is same-*origin*.
+
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+def same_origin_request(headers: dict) -> bool:
+    site = headers.get(b"sec-fetch-site")
+    if site is not None:
+        return site == b"same-origin"
+    origin = headers.get(b"origin")
+    host = headers.get(b"host")
+    if not origin or not host or origin == b"null":
+        return False
+    parsed = urllib.parse.urlsplit(origin.decode("latin1"))
+    return parsed.scheme in ("http", "https") and parsed.netloc.lower() == host.decode("latin1").lower()
+
+
+CSP = ("default-src 'self'; script-src 'self'; "
+       "style-src 'self' https://cdn.jsdelivr.net; font-src 'self' https://cdn.jsdelivr.net; "
+       "img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; "
+       "form-action 'self'; frame-ancestors 'none'")
+
+
+class SecurityMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                hdrs = list(message.get("headers", []))
+                hdrs.append((b"content-security-policy", CSP.encode()))
+                hdrs.append((b"x-content-type-options", b"nosniff"))
+                message["headers"] = hdrs
+            await send(message)
+
+        if scope["method"] not in SAFE_METHODS and not same_origin_request(dict(scope["headers"])):
+            res = JSONResponse({"detail": "교차 출처 요청은 허용되지 않습니다."}, status_code=403)
+            return await res(scope, receive, send_with_headers)
+        await self.app(scope, receive, send_with_headers)
+
+
 app = FastAPI(title=APP_TITLE, docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 app.add_middleware(
     SessionMiddleware,
-    secret_key=load_secret_key(),
+    secret_key=SECRET_KEY,
     session_cookie="cal_session",
-    max_age=60 * 60 * 24 * 30,
+    max_age=SESSION_MAX_AGE,
     same_site="lax",
     https_only=COOKIE_SECURE,
 )
+app.add_middleware(SecurityMiddleware)
+app.add_middleware(ProxyHeadersMiddleware)  # outermost: fixes the client address first
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 _failed: dict[str, list[float]] = {}
 LOCK_WINDOW = 300
 MAX_FAILS = 5
 MAX_TRACKED_IPS = 4096
+# Per-IP limits alone are useless against an attacker with many addresses, so also cap
+# failures site-wide. While tripped, login is closed for everyone (the admin included)
+# until the window drains — a lockout beats an unbounded guessing rate.
+GLOBAL_WINDOW = 900
+GLOBAL_MAX_FAILS = 30
+_global_failed: deque = deque()
 
 
 def forget_stale_failures(now: float):
@@ -170,7 +325,12 @@ def forget_stale_failures(now: float):
 
 
 def is_authed(request: Request) -> bool:
-    return request.session.get("user") == ADMIN_USERNAME
+    if request.session.get("user") != ADMIN_USERNAME:
+        return False
+    if request.session.get("gen") != session_generation():
+        request.session.clear()  # revoked: drop the stale cookie too
+        return False
+    return True
 
 
 def require_auth(request: Request):
@@ -210,24 +370,36 @@ async def login(body: LoginBody, request: Request):
     ip = request.client.host if request.client else "?"
     now = time.time()
     forget_stale_failures(now)
+    while _global_failed and now - _global_failed[0] >= GLOBAL_WINDOW:
+        _global_failed.popleft()
     fails = [t for t in _failed.get(ip, []) if now - t < LOCK_WINDOW]
-    if len(fails) >= MAX_FAILS:
+    if len(fails) >= MAX_FAILS or len(_global_failed) >= GLOBAL_MAX_FAILS:
         raise HTTPException(429, "로그인 시도가 너무 많습니다. 잠시 후 다시 시도하세요.")
     ok_user = hmac.compare_digest(body.username.encode(), ADMIN_USERNAME.encode())
     ok_pass = hmac.compare_digest(body.password.encode(), ADMIN_PASSWORD.encode())
     if not (ok_user and ok_pass):
         fails.append(now)
         _failed[ip] = fails
+        _global_failed.append(now)
         await asyncio.sleep(0.5)
         raise HTTPException(401, "아이디 또는 비밀번호가 올바르지 않습니다.")
     _failed.pop(ip, None)
     request.session.clear()
     request.session["user"] = ADMIN_USERNAME
+    request.session["gen"] = session_generation()
     return {"ok": True}
 
 
 @app.post("/api/logout")
 def logout(request: Request):
+    request.session.clear()
+    return {"ok": True}
+
+
+@app.post("/api/logout-all", dependencies=[Depends(require_auth)])
+def logout_all(request: Request):
+    """Sign out every device: bump the generation so all issued cookies stop working."""
+    bump_session_generation()
     request.session.clear()
     return {"ok": True}
 
@@ -333,10 +505,10 @@ def list_calendars(request: Request):
                 "id": r["sub_id"],
                 "interval_minutes": r["sub_interval"],
                 "last_synced_at": r["sub_synced_at"],
-                "last_error": r["sub_error"],
             }
-            if authed:  # feed URLs often embed a private token
+            if authed:  # feed URLs often embed a private token; errors name hosts
                 cal["subscription"]["url"] = r["sub_url"]
+                cal["subscription"]["last_error"] = r["sub_error"]
         else:
             cal["subscription"] = None
         out.append(cal)
@@ -691,17 +863,118 @@ def normalize_feed_url(url: str) -> str:
     return url
 
 
+class FeedError(Exception):
+    """A feed failure whose message is safe to show and store (no upstream bodies, no internals)."""
+
+
+FEED_TIMEOUT = 15          # per socket operation
+FEED_DEADLINE = 30         # whole fetch, redirects included
+FEED_MAX_REDIRECTS = 5
+
+
+def public_address(ip_text: str) -> bool:
+    ip = ipaddress.ip_address(ip_text.split("%", 1)[0])
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    # is_global excludes RFC1918 (docker's 172.16/12 included), loopback, link-local,
+    # CGNAT 100.64/10, unique-local fc00::/7, documentation and reserved ranges
+    return ip.is_global and not (ip.is_multicast or ip.is_private or ip.is_loopback or ip.is_link_local
+                                 or ip.is_reserved or ip.is_unspecified)
+
+
+def resolve_public(host: str, port: int) -> str:
+    """Resolve host and return an address to connect to, refusing if ANY answer is non-public."""
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError):
+        raise FeedError("주소를 찾을 수 없습니다.")
+    addrs = [ai[4][0] for ai in infos]
+    if not addrs:
+        raise FeedError("주소를 찾을 수 없습니다.")
+    if not all(public_address(a) for a in addrs):
+        raise FeedError("내부망 주소로는 구독할 수 없습니다.")
+    return addrs[0]
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """Connects to an already-vetted IP while keeping the real host for Host/SNI/cert checks."""
+
+    def __init__(self, host, port, ip, tls, timeout):
+        super().__init__(host, port, timeout=timeout)
+        self._ip, self._tls = ip, tls
+
+    def connect(self):
+        sock = socket.create_connection((self._ip, self.port), self.timeout)
+        if self._tls:
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=self.host)
+        self.sock = sock
+
+
 def fetch_feed(url: str) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "SelfHostedCalendar/1.0", "Accept": "text/calendar, */*"})
-    with urllib.request.urlopen(req, timeout=30) as res:
-        data = res.read(MAX_ICS_BYTES + 1)
-    if len(data) > MAX_ICS_BYTES:
-        raise ValueError("피드가 너무 큽니다 (최대 10MB).")
-    return data
+    deadline = time.monotonic() + FEED_DEADLINE
+    for _ in range(FEED_MAX_REDIRECTS + 1):
+        if time.monotonic() > deadline:
+            raise FeedError("시간이 초과됐습니다.")
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise FeedError("http(s) 주소만 구독할 수 있습니다.")
+        tls = parts.scheme == "https"
+        try:
+            port = parts.port or (443 if tls else 80)
+        except ValueError:
+            raise FeedError("잘못된 주소입니다.")
+        ip = resolve_public(parts.hostname, port)
+        path = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
+        conn = _PinnedHTTPConnection(parts.hostname, port, ip, tls, FEED_TIMEOUT)
+        try:
+            conn.request("GET", path, headers={"User-Agent": "SelfHostedCalendar/1.0",
+                                               "Accept": "text/calendar, */*", "Accept-Encoding": "identity"})
+            res = conn.getresponse()
+            if res.status in (301, 302, 303, 307, 308):
+                loc = res.getheader("Location")
+                if not loc:
+                    raise FeedError(f"원본 서버 응답 오류 (HTTP {res.status})")
+                url = urllib.parse.urljoin(url, loc)  # next hop is re-validated from scratch
+                continue
+            if res.status != 200:
+                raise FeedError(f"원본 서버 응답 오류 (HTTP {res.status})")
+            length = res.getheader("Content-Length")
+            if length and length.isdigit() and int(length) > MAX_ICS_BYTES:
+                raise FeedError("피드가 너무 큽니다 (최대 10MB).")
+            chunks, total = [], 0
+            while True:
+                if time.monotonic() > deadline:
+                    raise FeedError("시간이 초과됐습니다.")
+                chunk = res.read1(65536)  # one recv at a time so the deadline is honoured
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_ICS_BYTES:
+                    raise FeedError("피드가 너무 큽니다 (최대 10MB).")
+                chunks.append(chunk)
+            return b"".join(chunks)
+        except FeedError:
+            raise
+        except ssl.SSLError:
+            raise FeedError("TLS 인증서를 확인할 수 없습니다.")
+        except (socket.timeout, TimeoutError):
+            raise FeedError("시간이 초과됐습니다.")
+        except (OSError, http.client.HTTPException):
+            raise FeedError("원본 서버에 연결할 수 없습니다.")
+        finally:
+            conn.close()
+    raise FeedError("리디렉션이 너무 많습니다.")
+
+
+def parse_feed(data: bytes):
+    try:
+        return parse_ics(data)
+    except Exception:
+        raise FeedError("ICS 형식이 아닙니다.")
 
 
 def error_text(exc: Exception) -> str:
-    return (str(getattr(exc, "reason", None) or exc) or exc.__class__.__name__)[:300]
+    return str(exc)[:300] if isinstance(exc, FeedError) else "피드를 처리할 수 없습니다."
 
 
 def sync_subscription(sub_id: int) -> dict:
@@ -712,7 +985,7 @@ def sync_subscription(sub_id: int) -> dict:
             raise HTTPException(404, "구독을 찾을 수 없습니다.")
         conn.execute("UPDATE subscriptions SET last_attempt_at = datetime('now') WHERE id = ?", (sub_id,))
     try:
-        _, events = parse_ics(fetch_feed(sub["url"]))
+        _, events = parse_feed(fetch_feed(sub["url"]))
     except Exception as exc:
         with db() as conn:
             conn.execute("UPDATE subscriptions SET last_error = ? WHERE id = ?", (error_text(exc), sub_id))
@@ -779,7 +1052,7 @@ class SubscriptionUpdate(BaseModel):
 async def create_subscription(body: SubscriptionBody):
     url = normalize_feed_url(body.url)
     try:
-        cal_name, _ = parse_ics(await asyncio.to_thread(fetch_feed, url))
+        cal_name, _ = parse_feed(await asyncio.to_thread(fetch_feed, url))
     except Exception as exc:
         raise HTTPException(422, f"ICS 주소를 불러올 수 없습니다: {error_text(exc)}")
     name = (body.name or "").strip() or cal_name or "구독 캘린더"

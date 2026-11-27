@@ -131,7 +131,7 @@ body:not(.authed) .auth-only { display: none !important; }
 }
 .side-action:hover { background: var(--bg-sunken); }
 .side-action svg { width: 18px; height: 18px; color: var(--text-2); }
-.side-foot { margin-top: auto; display: flex; align-items: center; justify-content: space-between; padding: 12px 8px 0; border-top: 1px solid var(--line); font-size: 13px; }
+.side-foot { margin-top: auto; display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; justify-content: space-between; padding: 12px 8px 0; border-top: 1px solid var(--line); font-size: 13px; }
 .who { display: flex; align-items: center; gap: 8px; color: var(--text-2); }
 .who-dot { width: 8px; height: 8px; border-radius: 50%; background: #2ecc71; box-shadow: 0 0 0 3px rgba(46, 204, 113, .2); }
 .link-btn { color: var(--text-3); text-decoration: underline; text-underline-offset: 3px; }

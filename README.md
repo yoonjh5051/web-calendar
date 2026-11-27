@@ -46,6 +46,7 @@ docker compose up -d --build
 | `PUBLIC_VIEW` | `true` | `false` 면 보기도 로그인 필요 |
 | `COOKIE_SECURE` | `false` | HTTPS 리버스 프록시 뒤라면 `true` |
 | `APP_TZ` | `Asia/Seoul` | 일정 시간 기준 타임존 |
+| `TRUSTED_PROXIES` | `127.0.0.1` | X-Forwarded-For 를 믿을 프록시 (IP·CIDR·호스트명, 쉼표 구분) |
 
 ## 사용법
 

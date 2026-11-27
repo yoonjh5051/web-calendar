@@ -1040,6 +1040,10 @@
     await api("POST", "/api/logout").catch(() => {});
     location.href = "/";
   });
+  $("#logoutAllBtn").addEventListener("click", async () => {
+    await api("POST", "/api/logout-all").catch(() => {});
+    location.href = "/";
+  });
 
   const grid = $("#grid");
   grid.addEventListener("click", (e) => {
