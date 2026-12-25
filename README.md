@@ -69,6 +69,7 @@ docker compose up -d --build
 ```
 app/main.py          FastAPI 서버 (인증, 일정/캘린더 API, 반복 일정 전개)
 app/ics.py           ICS 가져오기/내보내기
+app/recurrence.py    반복 규칙 검사 (서버를 멈추게 하는 규칙 차단)
 app/static/          프론트엔드 (빌드 없는 바닐라 JS)
 seed/                첫 실행 시 가져올 ICS 파일
 ```

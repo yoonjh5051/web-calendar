@@ -18,14 +18,14 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
-from dateutil.rrule import rrulestr
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.middleware.sessions import SessionMiddleware
 
 from ics import APP_TZ, export_ics, parse_ics
+from recurrence import MAX_YEAR, MIN_YEAR, build_rule, check_rule
 
 BASE_DIR = Path(__file__).parent
 STATIC_DIR = BASE_DIR / "static"
@@ -39,9 +39,9 @@ PUBLIC_VIEW = os.environ.get("PUBLIC_VIEW", "true").lower() in ("1", "true", "ye
 COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "false").lower() in ("1", "true", "yes")
 APP_TITLE = os.environ.get("APP_TITLE", "My Calendar")
 
-if not ADMIN_PASSWORD:
+if ADMIN_PASSWORD in ("", "change-me-please"):  # the .env.example value is public knowledge
     ADMIN_PASSWORD = secrets.token_urlsafe(12)
-    print(f"[calendar] ADMIN_PASSWORD is not set. Temporary password for '{ADMIN_USERNAME}': {ADMIN_PASSWORD}", flush=True)
+    print(f"[calendar] ADMIN_PASSWORD is not set (or still the example value). Temporary password for '{ADMIN_USERNAME}': {ADMIN_PASSWORD}", flush=True)
 
 
 def load_secret_key() -> str:
@@ -52,6 +52,7 @@ def load_secret_key() -> str:
     if path.exists():
         return path.read_text().strip()
     key = secrets.token_urlsafe(48)
+    path.touch(mode=0o600)
     path.write_text(key)
     return key
 
@@ -267,6 +268,25 @@ CSP = ("default-src 'self'; script-src 'self'; "
        "form-action 'self'; frame-ancestors 'none'")
 
 
+MAX_ICS_BYTES = 10 * 1024 * 1024
+MAX_JSON_BYTES = 128 * 1024
+
+
+def limited_receive(receive, limit: int):
+    """FastAPI reads the whole body before it runs the login check, so without a cap
+    anyone could make the server swallow gigabytes. Also covers chunked bodies."""
+    total = 0
+
+    async def wrapped():
+        nonlocal total
+        message = await receive()
+        total += len(message.get("body", b""))
+        if total > limit:
+            raise HTTPException(413, "요청이 너무 큽니다.")
+        return message
+    return wrapped
+
+
 class SecurityMiddleware:
     def __init__(self, app):
         self.app = app
@@ -286,7 +306,12 @@ class SecurityMiddleware:
         if scope["method"] not in SAFE_METHODS and not same_origin_request(dict(scope["headers"])):
             res = JSONResponse({"detail": "교차 출처 요청은 허용되지 않습니다."}, status_code=403)
             return await res(scope, receive, send_with_headers)
-        await self.app(scope, receive, send_with_headers)
+        limit = MAX_ICS_BYTES + 64 * 1024 if scope["path"] == "/api/import" else MAX_JSON_BYTES
+        length = dict(scope["headers"]).get(b"content-length", b"")
+        if length.isdigit() and int(length) > limit:
+            res = JSONResponse({"detail": "요청이 너무 큽니다."}, status_code=413, headers={"Connection": "close"})
+            return await res(scope, receive, send_with_headers)
+        await self.app(scope, limited_receive(receive, limit), send_with_headers)
 
 
 app = FastAPI(title=APP_TITLE, docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -375,8 +400,8 @@ async def login(body: LoginBody, request: Request):
     fails = [t for t in _failed.get(ip, []) if now - t < LOCK_WINDOW]
     if len(fails) >= MAX_FAILS or len(_global_failed) >= GLOBAL_MAX_FAILS:
         raise HTTPException(429, "로그인 시도가 너무 많습니다. 잠시 후 다시 시도하세요.")
-    ok_user = hmac.compare_digest(body.username.encode(), ADMIN_USERNAME.encode())
-    ok_pass = hmac.compare_digest(body.password.encode(), ADMIN_PASSWORD.encode())
+    ok_user = hmac.compare_digest(body.username.encode("utf-8", "surrogatepass"), ADMIN_USERNAME.encode())
+    ok_pass = hmac.compare_digest(body.password.encode("utf-8", "surrogatepass"), ADMIN_PASSWORD.encode())
     if not (ok_user and ok_pass):
         fails.append(now)
         _failed[ip] = fails
@@ -458,7 +483,7 @@ def series_ended(ev: dict, today: str) -> bool:
         start = parse_point(ev["start"], all_day)
         end = parse_point(ev["end"], all_day)
         span = (end - start) + (timedelta(days=1) if all_day else timedelta(0))
-        rs = rrulestr(ev["rrule"], dtstart=start, forceset=True)
+        rs = build_rule(ev["rrule"], start)
         exdates = ev.get("exdates") or []
         if isinstance(exdates, str):
             exdates = json.loads(exdates or "[]")
@@ -568,7 +593,7 @@ class EventBody(BaseModel):
             return None
         v = v.removeprefix("RRULE:")
         try:
-            rrulestr(v, dtstart=datetime(2000, 1, 1))
+            check_rule(v)
         except Exception:
             raise ValueError("잘못된 반복 규칙입니다.")
         return v
@@ -606,7 +631,7 @@ def expand(ev: dict, range_start: datetime, range_end: datetime) -> list[dict]:
         return [dict(ev, occurrence=ev["start"])]
 
     try:
-        rs = rrulestr(ev["rrule"], dtstart=start, forceset=True)
+        rs = build_rule(ev["rrule"], start)
         for ex in ev["exdates"]:
             try:
                 rs.exdate(parse_point(ex, all_day))
@@ -640,12 +665,16 @@ def list_events(start: str, end: str, request: Request):
         rend = datetime.fromisoformat(end[:10])
     except ValueError:
         raise HTTPException(422, "start/end 는 YYYY-MM-DD 형식이어야 합니다.")
+    # recurring events are expanded over this window, so an open-ended one is expensive
+    if not (MIN_YEAR <= rstart.year and rend.year <= MAX_YEAR and rend - rstart <= timedelta(days=400)):
+        raise HTTPException(422, "조회할 수 없는 기간입니다.")
+    start, end = rstart.strftime("%Y-%m-%d"), rend.strftime("%Y-%m-%d")
     with db() as conn:
         calendars = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM calendars")}
         rows = conn.execute(
             "SELECT * FROM events WHERE "
             "(rrule IS NULL AND start < ? AND end >= ?) OR (rrule IS NOT NULL AND start < ?)",
-            (end[:10], start[:10], end[:10]),
+            (end, start, end),
         ).fetchall()
     result = []
     for row in rows:
@@ -658,15 +687,16 @@ def list_events(start: str, end: str, request: Request):
 
 
 @app.get("/api/search", dependencies=[Depends(require_view)])
-def search_events(q: str, request: Request):
+def search_events(request: Request, q: str = Query(max_length=100)):
     q = q.strip()
     if not q:
         return []
-    like = f"%{q}%"
+    like = "%" + re.sub(r"([\\%_])", r"\\\1", q) + "%"
     with db() as conn:
         calendars = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM calendars")}
         rows = conn.execute(
-            "SELECT * FROM events WHERE title LIKE ? OR location LIKE ? OR memo LIKE ? ORDER BY start DESC LIMIT 100",
+            "SELECT * FROM events WHERE title LIKE ? ESCAPE '\\' OR location LIKE ? ESCAPE '\\' "
+            "OR memo LIKE ? ESCAPE '\\' ORDER BY start DESC LIMIT 100",
             (like, like, like),
         ).fetchall()
     result = [row_to_event(r, calendars) for r in rows]
@@ -759,9 +789,6 @@ def delete_event(event_id: int, occurrence: Optional[str] = None):
 
 # ---------------------------------------------------------------- ics
 
-MAX_ICS_BYTES = 10 * 1024 * 1024
-
-
 SEED_DIR = Path(os.environ.get("SEED_DIR", BASE_DIR / "seed"))
 
 
@@ -819,7 +846,7 @@ async def import_ics(file: UploadFile = File(...), calendar_id: str = Form("new"
     if len(raw) > MAX_ICS_BYTES:
         raise HTTPException(413, "파일이 너무 큽니다 (최대 10MB).")
     try:
-        cal_name, events = parse_ics(raw)
+        cal_name, events = await asyncio.to_thread(parse_ics, raw)
     except Exception as exc:
         raise HTTPException(422, f"ICS 파일을 읽을 수 없습니다: {exc}")
     if not events:
@@ -872,10 +899,15 @@ FEED_DEADLINE = 30         # whole fetch, redirects included
 FEED_MAX_REDIRECTS = 5
 
 
+NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
 def public_address(ip_text: str) -> bool:
     ip = ipaddress.ip_address(ip_text.split("%", 1)[0])
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address) and (ip in NAT64 or ip.sixtofour or ip.teredo):
+        return False  # tunnels that could lead back to an internal IPv4 address
     # is_global excludes RFC1918 (docker's 172.16/12 included), loopback, link-local,
     # CGNAT 100.64/10, unique-local fc00::/7, documentation and reserved ranges
     return ip.is_global and not (ip.is_multicast or ip.is_private or ip.is_loopback or ip.is_link_local
@@ -1052,7 +1084,7 @@ class SubscriptionUpdate(BaseModel):
 async def create_subscription(body: SubscriptionBody):
     url = normalize_feed_url(body.url)
     try:
-        cal_name, _ = parse_feed(await asyncio.to_thread(fetch_feed, url))
+        cal_name, _ = await asyncio.to_thread(lambda: parse_feed(fetch_feed(url)))
     except Exception as exc:
         raise HTTPException(422, f"ICS 주소를 불러올 수 없습니다: {error_text(exc)}")
     name = (body.name or "").strip() or cal_name or "구독 캘린더"
