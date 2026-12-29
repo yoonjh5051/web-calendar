@@ -8,7 +8,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 COPY app/requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# pip 은 설치할 때만 쓴다 — 도는 이미지에는 남기지 않는다.
+RUN pip install --no-cache-dir -r requirements.txt && pip uninstall -y pip
 
 COPY app/ .
 COPY seed/ ./seed/
